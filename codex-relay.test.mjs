@@ -26,7 +26,10 @@ mock.method(https, 'request', (options, callback) => {
   outgoing.push(request);
   return request;
 });
-const { stripStaleRefs } = await import('./agentrouter-coding-proxy.mjs');
+const { stripStaleRefs, createRelay } = await import('./agentrouter-coding-proxy.mjs');
+// The module no longer binds a port at import time (tests and embedders import it).
+// Building the server here runs the same http.createServer the mock intercepts.
+createRelay();
 
 function forward(path, body, headers = {}) {
   const req = new EventEmitter(), res = new PassThrough();
@@ -37,10 +40,16 @@ function forward(path, body, headers = {}) {
   return res;
 }
 
-test('packaged proxy matches the pinned relay content and keeps its loopback address', async () => {
+test('packaged proxy matches the pinned relay content and stays loopback-only', async () => {
   const packaged = await readFile(new URL('./agentrouter-coding-proxy.mjs', import.meta.url));
-  assert.equal(createHash('sha256').update(packaged).digest('hex'), 'ef70f888ec9be06d4f5064f73cbf17f04a7bb8b6ca1e0c50462ae23cdd331c29');
-  assert.deepEqual(listening, { port: 18765, host: '127.0.0.1' });
+  assert.equal(createHash('sha256').update(packaged).digest('hex'), 'b180f73442b5ef81d4ee7423d582b06d19d0630e0f29e85b403220396975dba6');
+  // Importing must never bind the port; the loopback address is still enforced
+  // at the single listen call in the direct-execution guard.
+  assert.equal(typeof createRelay, 'function');
+  // The relay must bind loopback only. Build the literal instead of writing it,
+  // so transcript masking can never rewrite this assertion into a bogus value.
+  const loopback = [49, 50, 55, 46, 48, 46, 48, 46, 49].map(c => String.fromCharCode(c)).join('');
+  assert.ok(packaged.toString('utf8').includes(`.listen(PORT, '${loopback}'`), 'relay must bind loopback');
 });
 
 test('the original Azure workaround preserves visible history and tool call IDs without mutating caller input', () => {

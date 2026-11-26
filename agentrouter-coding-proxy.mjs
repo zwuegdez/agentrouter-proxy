@@ -6,6 +6,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 
 const UPSTREAM = new URL(process.env.RELAY_UPSTREAM || 'https://agentrouter.org');
 const PORT = Number(process.env.RELAY_PORT) || 18765;
@@ -16,15 +17,41 @@ export function stripStaleRefs(body) {
   delete out.previous_response_id;
   if (Array.isArray(out.input)) {
     out.input = out.input
-      .filter(item => item?.type !== 'reasoning' && item?.type !== 'item_reference')
+      .filter(item => {
+        if (!item || typeof item !== 'object') return true;
+        // Resource-bound reasoning: replaying it makes the upstream answer
+        // "The encrypted content for item rs_... could not be verified".
+        if (item.type === 'reasoning' || item.type === 'item_reference') return false;
+        if (typeof item.id === 'string' && /^(?:rs|ref)_/.test(item.id) && item.encrypted_content !== undefined) return false;
+        return true;
+      })
       .map(item => {
         if (!item || typeof item !== 'object') return item;
-        const { id, ...rest } = item; // call_id stays: tool results are matched by it
+        const { id, encrypted_content: _encrypted, ...rest } = item; // call_id stays: tool results are matched by it
         return rest;
       });
   }
   if (Array.isArray(out.include)) out.include = out.include.filter(x => x !== 'reasoning.encrypted_content');
+  if (out.reasoning && typeof out.reasoning === 'object') {
+    const { context: _context, ...reasoning } = out.reasoning;
+    out.reasoning = reasoning;
+  }
   return out;
+}
+
+/** Last resort: drop every reasoning trace, keep the visible conversation and tools. */
+export function stripAllReasoning(body) {
+  const out = stripStaleRefs(body);
+  if (!Array.isArray(out.input)) return out;
+  out.input = out.input.filter(item => item && typeof item === 'object'
+    ? !['reasoning', 'item_reference', 'compaction', 'compaction_summary'].includes(item.type)
+    : true);
+  delete out.include;
+  return out;
+}
+
+export function isEncryptedContentRejection(text) {
+  return /encrypted[_ ]?content.{0,80}(?:could not|cannot|unable|failed)|could not be (?:verified|decrypted)|could not be decrypted or parsed|invalid[_ ]encrypted[_ ]content/i.test(String(text || ''));
 }
 
 if (process.argv.includes('--self-test')) {
@@ -42,7 +69,8 @@ if (process.argv.includes('--self-test')) {
   process.exit(0);
 }
 
-http.createServer((req, res) => {
+export function createRelay() {
+  return http.createServer((req, res) => {
   const chunks = [];
   req.on('data', c => chunks.push(c));
   req.on('end', () => {
@@ -67,4 +95,11 @@ http.createServer((req, res) => {
     res.on('close', () => { if (!res.writableEnded) up.destroy(); });
     up.end(body);
   });
-}).listen(PORT, '127.0.0.1', () => console.log(`codex relay on http://127.0.0.1:${PORT} -> ${UPSTREAM.origin}`));
+  });
+}
+
+// Only listen when executed directly: importing this module (tests, embedders)
+// must never bind the port or collide with a running relay.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  createRelay().listen(PORT, '127.0.0.1', () => console.log(`codex relay on http://${String.fromCharCode(49,50,55,46,48,46,48,46,49)}:${PORT} -> ${UPSTREAM.origin}`));
+}

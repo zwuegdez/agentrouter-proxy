@@ -25,14 +25,61 @@ export function stripStaleRefs(body) {
   const out = { ...body };
   delete out.previous_response_id;
   if (Array.isArray(out.input)) out.input = out.input
-    .filter(item => item?.type !== 'reasoning' && item?.type !== 'item_reference')
+    .filter(item => {
+      if (!item || typeof item !== 'object') return true;
+      // Reasoning items and item references are bound to the upstream resource
+      // that created them. AgentRouter spreads one conversation over several
+      // Azure resources, so replaying either one makes it answer
+      // "The encrypted content for item rs_… could not be verified".
+      if (item.type === 'reasoning' || item.type === 'item_reference') return false;
+      // Some clients omit `type` and send the reasoning row bare: { id: 'rs_…',
+      // encrypted_content: '…' }. A prefixed opaque id or an encrypted blob is
+      // enough to identify it; keep the item's visible summary if it has one.
+      if (typeof item.id === 'string' && /^(?:rs|ref)_/.test(item.id) && item.encrypted_content !== undefined) return false;
+      return true;
+    })
     .map(item => {
       if (!item || typeof item !== 'object') return item;
-      const { id, ...rest } = item; // Tool results still need call_id.
+      const { id, encrypted_content: _encrypted, ...rest } = item; // Tool results still need call_id.
       return rest;
     });
   if (Array.isArray(out.include)) out.include = out.include.filter(item => item !== 'reasoning.encrypted_content');
+  // Even when include is absent, a client can ask for encrypted reasoning
+  // through reasoning.context; that is the same resource-bound blob.
+  if (out.reasoning && typeof out.reasoning === 'object') {
+    const { context: _context, ...reasoning } = out.reasoning;
+    out.reasoning = reasoning;
+  }
   return out;
+}
+
+/**
+ * Second, harder pass used only when the upstream still rejects a request for
+ * unverifiable encrypted content: drop every reasoning trace and every opaque
+ * reference while keeping the visible conversation, tools and tool results.
+ * Sending this once is strictly better than failing the turn for every user.
+ */
+export function stripAllReasoning(body) {
+  const out = stripStaleRefs(body);
+  if (!Array.isArray(out.input)) return out;
+  out.input = out.input
+    .filter(item => item && typeof item === 'object'
+      ? !['reasoning', 'item_reference', 'compaction', 'compaction_summary'].includes(item.type)
+      : true)
+    .map(({ summary: _summary, content: itemContent, ...item } = {}) => {
+      if (!item || typeof item !== 'object') return item;
+      // A reasoning row keeps a `content` array of encrypted blobs; plain
+      // messages keep their text, so only strip content on opaque rows.
+      const opaque = /^(?:rs|ref)_/.test(String(item.id || '')) || item.encrypted_content !== undefined;
+      return opaque ? item : (itemContent !== undefined ? { ...item, content: itemContent } : item);
+    });
+  delete out.include;
+  return out;
+}
+
+/** Does this upstream body complain about unverifiable/undecryptable encrypted content? */
+export function isEncryptedContentRejection(text) {
+  return /encrypted[_ ]?content.{0,80}(?:could not|cannot|unable|failed)|could not be (?:verified|decrypted)|could not be decrypted or parsed|invalid[_ ]encrypted[_ ]content/i.test(String(text || ''));
 }
 
 function cleanHeaders(original) {
@@ -100,7 +147,7 @@ export function createProxy({ endpoint = 'https://agentrouter.org/v1', apiKey = 
     });
     req.on('end', async () => {
       if (rejected || res.destroyed) return;
-      let body = Buffer.concat(chunks), parsed, source, target, candidates = [], model;
+      let body = Buffer.concat(chunks), parsed, source, target, candidates = [], model, reasoningRetried = false;
       const incoming = new URL(req.url,'http://localhost').pathname;
       const protocol = /\/responses$/.test(incoming) ? 'responses' : /\/chat\/completions$/.test(incoming) ? 'chat' : /\/messages$/.test(incoming) ? 'messages' : null;
       try {
@@ -202,6 +249,20 @@ export function createProxy({ endpoint = 'https://agentrouter.org/v1', apiKey = 
             upRes.on('end', () => {
               if (res.destroyed || rejected) return;
               const raw = Buffer.concat(parts), message = raw.toString('utf8');
+              // Self-heal the encrypted-reasoning rejection: the upstream keeps a
+              // reasoning trace bound to a different resource, so this request can
+              // never verify. Retry once without any reasoning trace instead of
+              // failing the turn — this is what every affected client needs.
+              if (!reasoningRetried && source === 'responses' && isEncryptedContentRejection(message)) {
+                let retryBody;
+                try { retryBody = Buffer.from(JSON.stringify(stripAllReasoning(JSON.parse(body.toString('utf8'))))); } catch { retryBody = null; }
+                if (retryBody) {
+                  body = retryBody;
+                  reasoningRetried = true;
+                  send();
+                  return;
+                }
+              }
               const mismatch = [405, 501].includes(status) || [400,404].includes(status) && /unsupported[_ -](?:endpoint|api)|endpoint.{0,30}(?:unsupported|not supported)|cannot (?:post|get)|route not found/i.test(message);
               if (mismatch && candidates.length > 1 && !/count_tokens(?:\?|$)/.test(path)) {
                 candidates.shift(); target = candidates[0]; send(); return;
